@@ -1,0 +1,586 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Landscape Gardening - Appointment Scheduling Service
+
+# ─────────────────────────────────────────────────────────────
+# Global defaults applied to ALL Lambda functions
+# ─────────────────────────────────────────────────────────────
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        APPOINTMENTS_TABLE: !Ref AppointmentsTable
+        CLIENTS_TABLE: !Ref ClientsTable
+        APPOINTMENT_CREATED_TOPIC_ARN: !Ref AppointmentCreatedTopic
+        WEATHER_ALERT_TOPIC_ARN: !Ref WeatherAlertTopic
+        REMINDER_DUE_TOPIC_ARN: !Ref ReminderDueTopic
+        OUTBOUND_NOTIFICATION_TOPIC_ARN: !Ref OutboundNotificationTopic
+        SENDER_EMAIL: noreply@gardening.com
+        WEATHER_API_KEY: !Sub '{{resolve:ssm:/gardening/weather-api-key}}'
+
+# ─────────────────────────────────────────────────────────────
+# Resources
+# ─────────────────────────────────────────────────────────────
+Resources:
+
+  # ════════════════════════════════════════════════════════════
+  # LAMBDA FUNCTIONS
+  # ── 1. Triggered by API Gateway POST /appointments ──────────
+
+  CreateAppointmentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/create_appointment/
+      Handler: app.lambda_handler
+      Description: >
+        Validates request, saves to DynamoDB, publishes appointment.created.
+        Returns 201 immediately. All downstream work is async.
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AppointmentsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AppointmentCreatedTopic.TopicName
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt OutboundNotificationTopic.TopicName
+      Events:
+        CreateAppointment:
+          Type: Api
+          Properties:
+            Path: /appointments
+            Method: post
+            RestApiId: !Ref AppointmentApi
+
+  # ── 2. Triggered by AppointmentCreatedTopic ─────────────────
+  #       Fires in parallel with CheckWeatherFunction
+
+  AppointmentProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/appointment_processor/
+      Handler: app.lambda_handler
+      Description: >
+        Assigns available team member. Updates DynamoDB.
+        Publishes team assignment notification to OutboundNotificationTopic.
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AppointmentsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt OutboundNotificationTopic.TopicName
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AppointmentProcessorQueue.Arn
+            BatchSize: 10
+
+  # ── 3. Triggered by AppointmentCreatedTopic ─────────────────
+  #       Fires in parallel with AppointmentProcessorFunction
+
+  CheckWeatherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/check_weather/
+      Handler: app.lambda_handler
+      Description: >
+        Calls third-party weather API for appointment date.
+        If bad conditions publishes weather.alert to WeatherAlertTopic.
+        Fails silently on API errors — never blocks booking flow.
+      Timeout: 60
+      Policies:
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt WeatherAlertTopic.TopicName
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt WeatherCheckQueue.Arn
+            BatchSize: 10
+
+  # ── 4. Triggered by WeatherAlertTopic ───────────────────────
+
+  WeatherProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/weather_processor/
+      Handler: app.lambda_handler
+      Description: >
+        Finds all appointments affected by bad weather.
+        Flags them as weather_review. Never auto-cancels.
+        Publishes client notification to OutboundNotificationTopic.
+      Timeout: 60
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AppointmentsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt OutboundNotificationTopic.TopicName
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt WeatherProcessorQueue.Arn
+            BatchSize: 10
+
+  # ── 5. Triggered by CloudWatch cron — 9am UTC daily ─────────
+  #       NOT event-driven. This is the scheduler.
+
+  ReminderProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/reminder_processor/
+      Handler: app.lambda_handler
+      Description: >
+        Runs daily at 9am UTC via CloudWatch Events.
+        Finds all appointments scheduled for tomorrow.
+        Publishes one reminder.due message per appointment to ReminderDueTopic.
+        Does NOT send emails — that is SendReminderFunction's job.
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref AppointmentsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ReminderDueTopic.TopicName
+      Events:
+        DailySchedule:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 9 * * ? *)
+            Description: Daily reminder trigger at 9am UTC
+            Enabled: true
+
+  # ── 6. Triggered by ReminderDueTopic → ReminderQueue ────────
+  #       This is the SNS→SQS→Lambda part for reminders
+
+  SendReminderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/send_reminder/
+      Handler: app.lambda_handler
+      Description: >
+        Receives one appointment reminder request per SQS message.
+        Sends reminder email via SES.
+        Scales horizontally — multiple instances run in parallel
+        so 500 reminders fire simultaneously not sequentially.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: '*'
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ReminderQueue.Arn
+            BatchSize: 10
+
+  # ── 7. Triggered by OutboundNotificationTopic ────────────────
+  #       The dumb worker — no business logic, just sends
+
+  NotificationProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/notification_processor/
+      Handler: app.lambda_handler
+      Description: >
+        Receives notification requests from ANY service.
+        Sends email or SMS. Zero business logic.
+        Reusable by every service in the platform.
+        Used for: confirmations, weather alerts, team assignments.
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource: '*'
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationQueue.Arn
+            BatchSize: 10
+
+  # ════════════════════════════════════════════════════════════
+  # API GATEWAY
+  # ════════════════════════════════════════════════════════════
+
+  AppointmentApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Auth:
+        DefaultAuthorizer: AWS_IAM
+
+  # ════════════════════════════════════════════════════════════
+  # DYNAMODB TABLES
+  # ════════════════════════════════════════════════════════════
+
+  AppointmentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: appointments
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: appointment_id
+          AttributeType: S
+        - AttributeName: client_id
+          AttributeType: S
+        - AttributeName: scheduled_date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: appointment_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: client-date-index
+          KeySchema:
+            - AttributeName: client_id
+              KeyType: HASH
+            - AttributeName: scheduled_date
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  ClientsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: clients
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: client_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: client_id
+          KeyType: HASH
+
+  # ════════════════════════════════════════════════════════════
+  # SNS TOPICS
+  #
+  # AppointmentCreatedTopic — fans out to TWO queues
+  #   appointment processor + weather check run in parallel
+  #
+  # WeatherAlertTopic — published by CheckWeatherFunction
+  #   triggers WeatherProcessorFunction
+  #
+  # ReminderDueTopic — published by ReminderProcessorFunction
+  #   triggers SendReminderFunction
+  #   this satisfies the SNS→SQS→Lambda requirement for reminders
+  #
+  # OutboundNotificationTopic — published by multiple services
+  #   single channel for all outbound notifications
+  #   triggers NotificationProcessorFunction
+  # ════════════════════════════════════════════════════════════
+
+  AppointmentCreatedTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: appointment-created
+      Subscriptions:
+        - Protocol: sqs
+          Endpoint: !GetAtt AppointmentProcessorQueue.Arn
+        - Protocol: sqs
+          Endpoint: !GetAtt WeatherCheckQueue.Arn
+
+  WeatherAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: weather-alert
+      Subscriptions:
+        - Protocol: sqs
+          Endpoint: !GetAtt WeatherProcessorQueue.Arn
+
+  ReminderDueTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: reminder-due
+      Subscriptions:
+        - Protocol: sqs
+          Endpoint: !GetAtt ReminderQueue.Arn
+
+  OutboundNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: outbound-notification
+      Subscriptions:
+        - Protocol: sqs
+          Endpoint: !GetAtt NotificationQueue.Arn
+
+  # ════════════════════════════════════════════════════════════
+  # SQS QUEUES + DLQS
+  #
+  # Rule: VisibilityTimeout > Lambda Timeout
+  # Rule: maxReceiveCount = 3 retries before DLQ
+  # Rule: MessageRetentionPeriod = 14 days on all DLQs
+  # ════════════════════════════════════════════════════════════
+
+  AppointmentProcessorQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: appointment-processor-queue
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AppointmentProcessorDLQ.Arn
+        maxReceiveCount: 3
+
+  AppointmentProcessorDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: appointment-processor-dlq
+      MessageRetentionPeriod: 1209600
+
+  WeatherCheckQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: weather-check-queue
+      VisibilityTimeout: 120
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt WeatherCheckDLQ.Arn
+        maxReceiveCount: 3
+
+  WeatherCheckDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: weather-check-dlq
+      MessageRetentionPeriod: 1209600
+
+  WeatherProcessorQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: weather-processor-queue
+      VisibilityTimeout: 120
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt WeatherProcessorDLQ.Arn
+        maxReceiveCount: 3
+
+  WeatherProcessorDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: weather-processor-dlq
+      MessageRetentionPeriod: 1209600
+
+  ReminderQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: reminder-queue
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ReminderDLQ.Arn
+        maxReceiveCount: 3
+
+  ReminderDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: reminder-dlq
+      MessageRetentionPeriod: 1209600
+
+  NotificationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: notification-queue
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationDLQ.Arn
+        maxReceiveCount: 3
+
+  NotificationDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: notification-dlq
+      MessageRetentionPeriod: 1209600
+
+  # ════════════════════════════════════════════════════════════
+  # SQS QUEUE POLICIES
+  # Explicitly allow SNS to write to each queue
+  # Without these, SNS delivery silently fails
+  # ════════════════════════════════════════════════════════════
+
+  AppointmentProcessorQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref AppointmentProcessorQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt AppointmentProcessorQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref AppointmentCreatedTopic
+
+  WeatherCheckQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref WeatherCheckQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt WeatherCheckQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref AppointmentCreatedTopic
+
+  WeatherProcessorQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref WeatherProcessorQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt WeatherProcessorQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref WeatherAlertTopic
+
+  ReminderQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ReminderQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ReminderQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref ReminderDueTopic
+
+  NotificationQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref NotificationQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt NotificationQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref OutboundNotificationTopic
+
+  # ════════════════════════════════════════════════════════════
+  # CLOUDWATCH ALARMS
+  # Alert ops team immediately when anything lands in a DLQ
+  # ════════════════════════════════════════════════════════════
+
+  AppointmentProcessorDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: appointment-processor-dlq-not-empty
+      AlarmDescription: Messages in appointment processor DLQ
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AppointmentProcessorDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+  WeatherCheckDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: weather-check-dlq-not-empty
+      AlarmDescription: Messages in weather check DLQ
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt WeatherCheckDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+  WeatherProcessorDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: weather-processor-dlq-not-empty
+      AlarmDescription: Messages in weather processor DLQ
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt WeatherProcessorDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+  ReminderDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: reminder-dlq-not-empty
+      AlarmDescription: Messages in reminder DLQ
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ReminderDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+  NotificationDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: notification-dlq-not-empty
+      AlarmDescription: Messages in notification DLQ
+      MetricName: ApproximateNumberOfMessagesVisible
+      Namespace: AWS/SQS
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt NotificationDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+# ─────────────────────────────────────────────────────────────
+# OUTPUTS
+# ─────────────────────────────────────────────────────────────
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${AppointmentApi}.execute-api.${AWS::Region}.amazonaws.com/prod/'
+
+  CreateAppointmentFunction:
+    Description: Create Appointment Lambda ARN
+    Value: !GetAtt CreateAppointmentFunction.Arn
+
+  AppointmentsTable:
+    Description: DynamoDB Appointments table name
+    Value: !Ref AppointmentsTable
+
+  AppointmentCreatedTopic:
+    Description: SNS Topic ARN for appointment created events
+    Value: !Ref AppointmentCreatedTopic
+
+  OutboundNotificationTopic:
+    Description: SNS Topic ARN for all outbound notifications
+    Value: !Ref OutboundNotificationTopic
